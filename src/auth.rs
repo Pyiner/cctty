@@ -19,6 +19,7 @@ use crate::runner::{
 pub const DEFAULT_AUTH_LOGIN_TIMEOUT: Duration = Duration::from_secs(3600);
 
 const AUTH_LOGIN_POLL: Duration = Duration::from_millis(100);
+const AUTH_LOGIN_LAST_OUTPUT: Duration = Duration::from_secs(1);
 const PTY_TERMINATE_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone)]
@@ -260,6 +261,12 @@ async fn run_auth_login_session(
             process_auth_login_output(&process.recent_output(), &mut state, &event_tx).await?;
 
             if let Some(code) = process.try_wait()? {
+                // The exit can be seen before the reader has stored the last
+                // output, "Login successful" among it.
+                let exited = Instant::now();
+                while !process.output_ended() && exited.elapsed() < AUTH_LOGIN_LAST_OUTPUT {
+                    tokio::time::sleep(AUTH_LOGIN_POLL).await;
+                }
                 process_auth_login_output(&process.recent_output(), &mut state, &event_tx).await?;
                 if code != 0 {
                     send_auth_event(
@@ -380,4 +387,46 @@ fn auth_login_urls(text: &str) -> Vec<String> {
 
 pub(crate) fn auth_event_to_json(event: &AuthLoginEvent) -> Result<Value> {
     Ok(serde_json::to_value(event)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+
+    /// The CLI's exit can be seen while the terminal's reader still holds its
+    /// last line. A login that worked must not end without `Success`.
+    #[tokio::test]
+    async fn a_login_whose_last_line_is_stored_after_the_exit_still_succeeds() {
+        let dir = tempfile::tempdir().unwrap();
+        let claude = dir.path().join("claude");
+        std::fs::write(&claude, "#!/bin/sh\necho \"Login successful.\"\n").unwrap();
+        std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        crate::pty::STORE_DELAY.set(Duration::from_millis(400));
+        let mut session = AuthLoginSession::start(AuthLoginOptions {
+            claude_path: Some(claude),
+            ..AuthLoginOptions::default()
+        })
+        .unwrap();
+        let mut events = session.take_events();
+        let mut seen = Vec::new();
+        while let Some(event) = events.recv().await {
+            seen.push(event);
+        }
+
+        assert_eq!(session.wait().await.unwrap(), 0);
+        let ended = &seen[seen.len() - 2..];
+        assert!(
+            matches!(
+                ended,
+                [
+                    AuthLoginEvent::Success { .. },
+                    AuthLoginEvent::Exit { exit_code: 0 }
+                ]
+            ),
+            "{seen:?}"
+        );
+    }
 }

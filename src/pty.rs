@@ -11,6 +11,14 @@ use crate::error::{CcttyError, Result};
 
 const PTY_OUTPUT_BUFFER_LIMIT: usize = 64 * 1024;
 
+#[cfg(test)]
+thread_local! {
+    /// How long the reader of a process this thread spawns waits between
+    /// reading output and storing it.
+    pub(crate) static STORE_DELAY: std::cell::Cell<Duration> =
+        const { std::cell::Cell::new(Duration::ZERO) };
+}
+
 pub struct PtySpawnSpec {
     pub command: String,
     pub args: Vec<String>,
@@ -23,7 +31,7 @@ pub struct PtyProcess {
     pid: libc::pid_t,
     writer: File,
     output: Arc<Mutex<Vec<u8>>>,
-    _reader: std::thread::JoinHandle<()>,
+    reader: std::thread::JoinHandle<()>,
 }
 
 impl PtyProcess {
@@ -45,6 +53,12 @@ impl PtyProcess {
             .lock()
             .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
             .unwrap_or_default()
+    }
+
+    /// The reader has stored everything the terminal will ever say. False
+    /// while a child of the process still holds the terminal open.
+    pub fn output_ended(&self) -> bool {
+        self.reader.is_finished()
     }
 
     pub fn try_wait(&mut self) -> io::Result<Option<i32>> {
@@ -233,12 +247,16 @@ fn spawn_unix_pty(spec: &PtySpawnSpec) -> Result<PtyProcess> {
         .map_err(|error| CcttyError::Tty(format!("failed to clone pty master: {error}")))?;
     let output = Arc::new(Mutex::new(Vec::new()));
     let reader_output = output.clone();
+    #[cfg(test)]
+    let store_delay = STORE_DELAY.get();
     let reader_thread = std::thread::spawn(move || {
         let mut buf = [0_u8; 8192];
         loop {
             match reader.read(&mut buf) {
                 Ok(0) => break,
                 Ok(len) => {
+                    #[cfg(test)]
+                    std::thread::sleep(store_delay);
                     if let Ok(mut output) = reader_output.lock() {
                         output.extend_from_slice(&buf[..len]);
                         if output.len() > PTY_OUTPUT_BUFFER_LIMIT {
@@ -256,7 +274,7 @@ fn spawn_unix_pty(spec: &PtySpawnSpec) -> Result<PtyProcess> {
         pid,
         writer: master,
         output,
-        _reader: reader_thread,
+        reader: reader_thread,
     })
 }
 
